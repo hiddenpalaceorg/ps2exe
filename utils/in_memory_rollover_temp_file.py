@@ -62,8 +62,10 @@ class InMemoryRolloverTempFile(BaseFile):
     def _get_data(self, n=None, discard=False):
         data = b""
         mmap_pos = min(self.mmap_size, self.tell())
-        if not n:
+        if n is None:
             n = len(self) - self.tell()
+        if n <= 0:
+            return data
         mmap_read = min(n, self.mmap_size - mmap_pos)
         if mmap_read:
             self.mmap.seek(mmap_pos)
