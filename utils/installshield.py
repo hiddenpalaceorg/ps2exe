@@ -517,7 +517,6 @@ class InstallShieldCabWrapper(DecompressionCounterMixin):
         self._own_volume_fps = []
         self._string_cache = {}
         self._external_files = {}
-        self._sibling_containers = None
         self._unresolved_volumes = set()
         self._ignored_obfuscation = 0
         self._closed = False
@@ -857,17 +856,23 @@ class InstallShieldCabWrapper(DecompressionCounterMixin):
         self._own_volume_fps.append(fp)
         return fp
 
+    def _sibling_containers(self):
+        if SIBLING_DISC_RESOLVER is None:
+            return
+        siblings = iter(SIBLING_DISC_RESOLVER(self))
+        while True:
+            try:
+                yield next(siblings)
+            except StopIteration:
+                return
+            except Exception as e:
+                LOGGER.warning("Sibling disc resolution failed for %s: %s", self.path, e)
+                return
+
     def _open_cross_disc_volume(self, volume):
         if volume in self._unresolved_volumes:
             return None
-        if self._sibling_containers is None:
-            self._sibling_containers = []
-            if SIBLING_DISC_RESOLVER is not None:
-                try:
-                    self._sibling_containers = list(SIBLING_DISC_RESOLVER(self))
-                except Exception as e:
-                    LOGGER.warning("Sibling disc resolution failed for %s: %s", self.path, e)
-        for container, base_dir in self._sibling_containers:
+        for container, base_dir in self._sibling_containers():
             fp = self._open_sibling(volume, "cab", container, base_dir)
             if fp is None:
                 continue

@@ -1,9 +1,12 @@
 import json
 import logging
+import os
 import pathlib
 import re
 
+from common.iso_path_reader.methods.compressed import CompressedPathReader
 from common.iso_path_reader.methods.directory import DirectoryPathReader
+from utils.common import is_path_allowed
 
 LOGGER = logging.getLogger(__name__)
 
@@ -31,7 +34,8 @@ class DiscSetResolver:
         self.manifest = self._load_manifest(manifest_path) if manifest_path else []
         self._root = None
         self._containers = None
-        self._open_files = []
+        self._unopened = None
+        self._opened = []
 
     @staticmethod
     def _load_manifest(manifest_path):
@@ -57,12 +61,13 @@ class DiscSetResolver:
         self._root = path
 
     def close(self):
-        for container in self._containers or []:
-            self._close_quietly(container)
-        for fp in self._open_files:
-            self._close_quietly(fp)
+        # Nested readers sit on files opened from their parents, so close
+        # in reverse order of opening
+        for resource in reversed(self._opened):
+            self._close_quietly(resource)
         self._containers = None
-        self._open_files = []
+        self._unopened = None
+        self._opened = []
 
     @staticmethod
     def _close_quietly(fp):
@@ -72,13 +77,33 @@ class DiscSetResolver:
             pass
 
     def __call__(self, wrapper):
-        """SIBLING_DISC_RESOLVER interface, returns (container, base_dir)
-        pairs; a None base_dir means the cabinet's own directory"""
+        """SIBLING_DISC_RESOLVER interface, yields (container, base_dir)
+        pairs; a None base_dir means the cabinet's own directory. Containers
+        are opened only as the caller asks for them, and kept for later calls"""
         if self._containers is None:
             self._containers = []
-            for candidate in self._candidates():
-                self._containers.extend(self._open_disc(candidate))
-        return [(container, None) for container in self._containers]
+            self._unopened = self._open_containers()
+        index = 0
+        while True:
+            if index == len(self._containers):
+                container = next(self._unopened, None)
+                if container is None:
+                    return
+                self._containers.append(container)
+            yield self._containers[index], None
+            index += 1
+
+    def _open_containers(self):
+        # A gzipped ISO opens as an archive of the disc's own files, so
+        # archive entries are only opened after every sibling misses
+        archives = []
+        for candidate in self._candidates():
+            for reader in self._open_disc(candidate):
+                yield reader
+                if reader.volume_type == CompressedPathReader.volume_type:
+                    archives.append((reader, candidate))
+        for archive, disc_path in archives:
+            yield from self._open_archive_contents(archive, disc_path)
 
     def _candidates(self):
         if self._root is None:
@@ -180,6 +205,38 @@ class DiscSetResolver:
         except Exception as e:
             LOGGER.warning("Could not open sibling disc %s: %s", path, e)
             return []
+        readers = self._open_readers(fp, path.name, dir_reader, path)
+        if readers:
+            LOGGER.info("Opened sibling disc %s (%s)", path,
+                        ", ".join(reader.volume_type for reader in readers))
+        return readers
+
+    def _open_archive_contents(self, archive, disc_path):
+        # Listing first lets the archive finish reading each entry before
+        # any of them is opened
+        try:
+            files = list(archive.iso_iterator(archive.get_root_dir(), recursive=True))
+        except Exception as e:
+            LOGGER.warning("Could not list sibling disc %s: %s", disc_path, e)
+            return []
+        readers = []
+        for file in files:
+            file_path = archive.get_file_path(file)
+            if not is_path_allowed(file_path):
+                continue
+            try:
+                fp = archive.open_file(file)
+            except Exception as e:
+                LOGGER.debug("Could not open %s in sibling disc %s: %s", file_path, disc_path, e)
+                continue
+            nested = self._open_readers(fp, os.path.basename(file_path), archive, disc_path)
+            if nested:
+                LOGGER.info("Opened %s in sibling disc %s (%s)", file_path, disc_path,
+                            ", ".join(reader.volume_type for reader in nested))
+            readers.extend(nested)
+        return readers
+
+    def _open_readers(self, fp, name, parent, disc_path):
         try:
             fp.__enter__()
         except AttributeError:
@@ -187,13 +244,12 @@ class DiscSetResolver:
         readers = []
         try:
             readers, _ = self.factory.get_iso_path_readers(
-                fp, path.name, dir_reader, self.progress_manager)
+                fp, name, parent, self.progress_manager)
         except Exception as e:
-            LOGGER.warning("Could not read sibling disc %s: %s", path, e)
+            LOGGER.warning("Could not read sibling disc %s: %s", disc_path, e)
         if not readers:
             self._close_quietly(fp)
             return []
-        self._open_files.append(fp)
-        LOGGER.info("Opened sibling disc %s (%s)", path,
-                    ", ".join(reader.volume_type for reader in readers))
+        self._opened.append(fp)
+        self._opened.extend(readers)
         return readers
