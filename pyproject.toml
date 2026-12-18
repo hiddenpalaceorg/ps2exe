@@ -21,7 +21,8 @@ dependencies = [
     "inflate64~=1.0.4",
     "stream-inflate",
     "xor-cipher",
-    "numba"
+    "numba",
+    "zstandard>=0.25.0",
 ]
 
 [tool.uv]

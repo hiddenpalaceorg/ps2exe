@@ -38,6 +38,7 @@ from p3do.operafs import OperaFs
 from utils.archives import ArchiveWrapper
 from utils.installshield import InstallShieldCabWrapper, InstallShieldEmptyCabinet, InstallShieldNotFirstVolume
 from utils.files import BinWrapper, ConcatenatedFile, OffsetFile, MmappedFile, BinWrapperException, get_file_size
+from utils.wia import WiaFile, WIA_MAGIC, RVZ_MAGIC
 from wii.path_reader import WiiPathReader
 from wii.processor import WiiIsoProcessor
 from wii.utils.partition import Partition
@@ -196,6 +197,16 @@ class IsoProcessorFactory:
                     path_readers.append(XboxStfsPathReader(stfs, fp, parent_container))
                 except Exception as e:
                     exceptions[XboxStfsPathReader.volume_type] = e
+
+        fp.seek(0)
+        magic = fp.read(4)
+        if magic in (WIA_MAGIC, RVZ_MAGIC):
+            volume_type = "rvz" if magic == RVZ_MAGIC else "wia"
+            try:
+                fp = WiaFile(fp, file_name)
+            except Exception as e:
+                LOGGER.warning("Error processing %s: %s", file_name, e)
+                return path_readers, {**exceptions, volume_type: e}
 
         if isinstance(fp, io.IOBase):
             try:

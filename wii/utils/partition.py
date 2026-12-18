@@ -89,6 +89,10 @@ class Partition(object):
         """
         Reads decrypted data from the partition.
         """
+        if self.decrypted_source:
+            reader, index = self.decrypted_source
+            return reader.read_partition(index, offset, size)
+
         if not self.decryption_key:
             return self.read_raw(self.data_start + offset, size)
 
@@ -149,9 +153,44 @@ class Partition(object):
         self.data_size *= 4
 
         self.decryption_key = None
-        self.master_key = self._get_master_key(encrypted_title_key, title_id)
+        self.decrypted_source = self._find_decrypted_source()
+        if self.decrypted_source:
+            reader, index = self.decrypted_source
+            # Set the real key too, so anything falling through to read_cluster
+            # still behaves the same as on a plain disc image
+            self.decryption_key = reader.get_partition_key(index)
+            self.master_key = self._identify_master_key(encrypted_title_key, title_id)
+        else:
+            self.master_key = self._get_master_key(encrypted_title_key, title_id)
         LOGGER.info("Found master key %s, volume %d, index %d",
                     self.master_key, self.disc_infos.volume_group, self.disc_infos.index)
+
+    def _find_decrypted_source(self):
+        """Containers like RVZ/WIA store Wii partition data already decrypted.
+        Reading it from them directly skips re-encrypting it just so that this
+        class can decrypt it again. Duck typed so this module does not need to
+        know which container formats can do it.
+        """
+        get_index = getattr(self.disc.fp, "get_partition_index", None)
+        if get_index is None:
+            return None
+        index = get_index(self.disc_infos.offset + self.data_start)
+        if index is None:
+            return None
+        LOGGER.debug("Reading volume %d index %d as decrypted data",
+                     self.disc_infos.volume_group, self.disc_infos.index)
+        return self.disc.fp, index
+
+    def _identify_master_key(self, encrypted_key, title_id):
+        """The container handed us the title key outright, so work out which
+        master key the ticket's copy was encrypted with by elimination. Costs one
+        AES block per candidate instead of decrypting partition data."""
+        for key_type, key in MASTER_KEYS.items():
+            if self._decrypt_key(encrypted_key, title_id, key) == self.decryption_key:
+                return key_type
+        LOGGER.warning("Could not identify the master key for volume %d index %d",
+                       self.disc_infos.volume_group, self.disc_infos.index)
+        return None
 
     def _get_master_key(self, encrypted_key, title_id):
         # First check if the partition is even decrypted at all
