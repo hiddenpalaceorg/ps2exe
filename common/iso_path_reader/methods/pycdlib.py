@@ -13,7 +13,7 @@ from common.iso_path_reader.methods.chunked_hash_trait import ChunkedHashTrait
 from common.iso_path_reader.namespace_index import MISS, NamespaceIndex, NamespaceLog, directory_identity, \
     normalize_path
 from dates import datetime_from_iso_date
-from utils.files import ConcatenatedFile
+from utils.files import ConcatenatedFile, MixedFormFile
 from utils.mmap import FakeMemoryMap
 
 LOGGER = logging.getLogger(__name__)
@@ -191,7 +191,20 @@ class PyCdLibPathReader(ChunkedHashTrait, IsoPathReader):
         self._record_lookup("date", file, date)
         return date
 
+    def _mixed_form_layout(self, file):
+        find_layout = getattr(self.fp, "mixed_form_layout", None)
+        if find_layout is None or self.iso.logical_block_size != 2048:
+            return None
+        extents = self.get_file_extents(file)
+        if not extents or len(extents) != 1:
+            return None
+        return find_layout(*extents[0])
+
     def get_file_size(self, file):
+        layout = self._mixed_form_layout(file)
+        if layout is not None:
+            return layout.full_size
+
         size = 0
         try:
             size += file.data_length
@@ -291,6 +304,12 @@ class PyCdLibPathReader(ChunkedHashTrait, IsoPathReader):
         return f
 
     def open_file(self, file, file_io_cls=pycdlib.pycdlibio.PyCdlibIO):
+        layout = self._mixed_form_layout(file)
+        if layout is not None:
+            f = MixedFormFile(self.fp, layout)
+            f.name = self._file_path(file)
+            return f
+
         # Hack: If multiple files reference the same LBA but with different
         # sizes, update the inode's data size to be correct for this file
         if hasattr(file, "data_length"):

@@ -6,6 +6,8 @@ import mmap
 import os
 from io import UnsupportedOperation
 
+import numpy as np
+
 from utils.common import MSF
 from utils.mmap import FakeMemoryMap
 from utils.unscambler import unscramble_data, lookup_table
@@ -208,6 +210,48 @@ class BinWrapperException(Exception):
     pass
 
 
+class MixedFormLayout:
+    def __init__(self, first_sector, sector_sizes, full_size):
+        self.first_sector = first_sector
+        self.sector_sizes = sector_sizes
+        self.full_size = full_size
+
+
+class MixedFormFile(AccessBySliceFile):
+    def __init__(self, wrapper, layout):
+        super().__init__()
+        self.wrapper = wrapper
+        self.first_sector = layout.first_sector
+        self.sector_ends = np.cumsum(layout.sector_sizes)
+        self.sector_starts = self.sector_ends - layout.sector_sizes
+        self.size = int(self.sector_ends[-1])
+        self.name = None
+
+    def close(self):
+        pass
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start = key.start or 0
+            stop = self.size if key.stop is None else key.stop
+        else:
+            start, stop = key, key + 1
+        stop = min(stop, self.size)
+
+        data = bytearray()
+        index = int(np.searchsorted(self.sector_ends, start, side="right"))
+        while start < stop:
+            offset_in_sector = start - int(self.sector_starts[index])
+            length = min(stop, int(self.sector_ends[index])) - start
+            data += self.wrapper.read_sector_data(self.first_sector + index, offset_in_sector, length)
+            start += length
+            index += 1
+        return bytes(data)
+
+
 class BinWrapper(AccessBySliceFile):
     def __init__(self, fp, sector_size=None, sector_offset=None, virtual_sector_size=None):
         super().__init__()
@@ -240,6 +284,9 @@ class BinWrapper(AccessBySliceFile):
         if self.sector_size == 2352:
             self.starting_sector = self.get_first_sector()
             self.virtual_offset = self.starting_sector * self.virtual_sector_size
+            self.warn_formless_mode2()
+
+        self.mixed_form_layouts = {}
 
         LOGGER.debug(f"{self.sector_size=} {self.sector_offset=}")
 
@@ -277,11 +324,9 @@ class BinWrapper(AccessBySliceFile):
 
         while length > 0:
             sector = pos // self.virtual_sector_size
-            if sector >= self.starting_sector:
-                sector -= self.starting_sector
             pos_in_sector = pos % self.virtual_sector_size
             sector_read_length = min(length, self.virtual_sector_size - pos_in_sector)
-            read_pos = sector * self.sector_size + self.sector_offset + pos % self.virtual_sector_size
+            read_pos = self.sector_position(sector) + self.sector_offset + pos_in_sector
 
             LOGGER.debug(f"{pos=} {sector=} {pos_in_sector=} {sector_read_length=}")
 
@@ -335,6 +380,72 @@ class BinWrapper(AccessBySliceFile):
 
     def __len__(self):
         return self.length()
+
+    def sector_position(self, sector):
+        if sector >= self.starting_sector:
+            sector -= self.starting_sector
+        return sector * self.sector_size
+
+    def read_sector_data(self, sector, offset, length):
+        pos = self.sector_position(sector) + self.sector_offset + offset
+        return self.mmap[pos:pos + length]
+
+    @property
+    def has_subheaders(self):
+        return self.sector_size == 2352 and self.sector_offset == 24
+
+    def warn_formless_mode2(self):
+        if self.sector_offset != 16:
+            return
+        sector_header = b"\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"
+        header = self.mmap[0:16]
+        if header[0:12] == sector_header and header[15] == 2:
+            LOGGER.warning("%s has Mode 2 sectors without subheaders, reading only %d of their 2336 bytes",
+                           self.name, self.virtual_sector_size)
+
+    def mixed_form_layout(self, first_sector, byte_length):
+        # Form 2 sectors hold 2324 bytes but file sizes count them as 2048
+        if not self.has_subheaders or not byte_length:
+            return None
+        key = (first_sector, byte_length)
+        if key not in self.mixed_form_layouts:
+            self.mixed_form_layouts[key] = self._find_mixed_form_layout(first_sector, byte_length)
+        return self.mixed_form_layouts[key]
+
+    def _find_mixed_form_layout(self, first_sector, byte_length):
+        sector_count = math.ceil(byte_length / 2048)
+        is_form2 = self._form2_sectors(first_sector, sector_count)
+        if not is_form2.any():
+            return None
+
+        last_sector_size = byte_length - (sector_count - 1) * 2048
+        sector_sizes = np.where(is_form2, 2324, 2048)
+        missing_sectors = sector_count - len(is_form2)
+        full_size = int(sector_sizes.sum())
+        if missing_sectors:
+            # Still count the sectors the image is missing so the file shows up as incomplete
+            full_size += (missing_sectors - 1) * 2048 + last_sector_size
+        elif not is_form2[-1]:
+            sector_sizes[-1] = last_sector_size
+            full_size += last_sector_size - 2048
+        return MixedFormLayout(first_sector, sector_sizes, full_size)
+
+    def _form2_sectors(self, first_sector, sector_count):
+        sector_header = b"\x00\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x00"
+        is_form2 = np.zeros(sector_count, dtype=bool)
+        for index in range(sector_count):
+            pos = self.sector_position(first_sector + index)
+            header = self.mmap[pos:pos + 24]
+            image_ended = len(header) < 24
+            if image_ended:
+                return is_form2[:index]
+            # Audio sectors have no header
+            if header[0:12] != sector_header or header[15] != 2:
+                continue
+            # The submode is stored twice, check both in case one copy is damaged
+            submode = header[18] | header[22]
+            is_form2[index] = bool(submode & (1 << 5))
+        return is_form2
 
     def detect_sector_size(self):
         # 3DO discs

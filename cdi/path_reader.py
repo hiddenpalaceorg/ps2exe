@@ -1,5 +1,6 @@
 import io
 import logging
+import math
 from os.path import basename
 
 from common.iso_path_reader.methods.base import IsoPathReader
@@ -39,20 +40,38 @@ class CdiPathReader(IsoPathReader):
             if file.name == file_basename:
                 return file
 
-    def open_file(self, file):
-        f = io.BytesIO()
-        lbn = file.first_lbn
+    def _block_count(self, file):
+        # File sizes count every block as 2048 bytes, even Form 2 ones
+        count = math.ceil(file.size / 2048)
+        # Some discs count the size of their last file in 2352 byte blocks,
+        # which would make it run past the end of the volume
+        blocks_to_volume_end = self.get_pvd().volume_size - file.first_lbn
+        if blocks_to_volume_end > 0:
+            count = min(count, blocks_to_volume_end)
+        return count
+
+    def _blocks(self, file):
         size_left = file.size
-        while size_left > 0:
+        for lbn in range(file.first_lbn, file.first_lbn + self._block_count(file)):
             try:
                 block = self.iso.block(lbn)
             except IndexError:
-                if lbn == file.first_lbn:
-                    return f
+                block = None
+            if block is not None and block.subheader.form2:
+                yield block, block.data_size
+            else:
+                yield block, min(2048, size_left)
+            size_left -= 2048
+
+    def get_file_size(self, file):
+        return sum(length for _, length in self._blocks(file))
+
+    def open_file(self, file):
+        f = io.BytesIO()
+        for block, length in self._blocks(file):
+            if block is None:
                 break
-            f.write(block.data[0:min(block.data_size, size_left)])
-            lbn += 1
-            size_left -= block.data_size
+            f.write(block.data[0:length])
         f.seek(0)
         return f
 
@@ -65,24 +84,22 @@ class CdiPathReader(IsoPathReader):
         return file.creation_date
 
     def get_file_hash(self, file, algo):
-        lbn = file.first_lbn
         hash = algo()
-        size_left = file.size
-        while size_left > 0:
-            try:
-                block = self.iso.block(lbn)
-            except IndexError:
-                if lbn == file.first_lbn:
-                    LOGGER.warning("File %s out of iso range", self.get_file_path(file))
-                    return None, file.size
-                LOGGER.warning("File %s partially out of iso range. Read %d bytes out of %d bytes",
-                               self.get_file_path(file), file.size - size_left, self.get_file_size(file))
+        size_read = 0
+        for block, length in self._blocks(file):
+            if block is None:
                 break
-            file_data = block.data[0:min(block.data_size, size_left)]
-            hash.update(file_data)
-            lbn += 1
-            size_left -= block.data_size
-        return hash, size_left
+            hash.update(block.data[0:length])
+            size_read += length
+
+        size = self.get_file_size(file)
+        if size and not size_read:
+            LOGGER.warning("File %s out of iso range", self.get_file_path(file))
+            return None, size
+        if size_read != size:
+            LOGGER.warning("File %s partially out of iso range. Read %d bytes out of %d bytes",
+                           self.get_file_path(file), size_read, size)
+        return hash, size - size_read
 
     def get_file_sector(self, file):
         return file.first_lbn
