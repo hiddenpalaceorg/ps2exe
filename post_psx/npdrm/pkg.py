@@ -1,10 +1,10 @@
 import hashlib
+import math
 import struct
 
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA1
 from Crypto.Util import Counter, strxor
-from Crypto.Util.number import long_to_bytes
 
 from post_psx.types import PKGMetaData, PKGHeader, PKGExtHeader, PKGEntry, PKGDirectory
 from utils.files import get_file_size
@@ -17,32 +17,24 @@ LOGGER = logging.getLogger(__name__)
 
 class DebugCTR:
     def __init__(self, pkg_header_digest, block_num):
-        self.key = bytearray(pkg_header_digest[:8] * 2 + pkg_header_digest[8:16] * 2 + bytes(32))
+        self.key = pkg_header_digest[:8] * 2 + pkg_header_digest[8:16] * 2 + bytes(24)
         self.counter = block_num
-        self.block = bytes(16)
-        self.block_index = 16  # Force initial update
+        self.keystream = b""
 
-    def update_block(self):
-        self.key[56:64] = long_to_bytes(self.counter, 8)
-        self.block = hashlib.sha1(self.key).digest()[:16]
-        self.block_index = 0
-        self.counter += 1
+    def extend_keystream(self, blocks):
+        self.keystream += b"".join(
+            hashlib.sha1(self.key + counter.to_bytes(8, "big")).digest()[:16]
+            for counter in range(self.counter, self.counter + blocks)
+        )
+        self.counter += blocks
 
     def crypt(self, data):
-        data_len = len(data)
-        result = bytearray(data_len)
-        i = 0
-        while i < data_len:
-            if self.block_index == 16:
-                self.update_block()
-            chunk_size = min(16 - self.block_index, data_len - i)
-            result[i:i + chunk_size] = cyclic_xor(
-                data[i:i + chunk_size],
-                self.block[self.block_index:self.block_index + chunk_size]
-            )
-            self.block_index += chunk_size
-            i += chunk_size
-        return bytes(result)
+        # Xoring the whole buffer in one call is several times faster than going block by block
+        missing = len(data) - len(self.keystream)
+        if missing > 0:
+            self.extend_keystream(math.ceil(missing / 16))
+        keystream, self.keystream = self.keystream[:len(data)], self.keystream[len(data):]
+        return cyclic_xor(data, keystream)
 
     encrypt = decrypt = crypt
 
