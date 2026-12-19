@@ -52,6 +52,7 @@ class Subheader(object):
         self.channel_number = data[1]
         self.submode_raw    = data[2]
         self.coding_raw     = data[3]
+        self.submode_copy   = data[6]
 
     def _submode_flag(bit, doc):
         "helper for bit flag boilerplate"
@@ -65,7 +66,7 @@ class Subheader(object):
     data     = _submode_flag(3, "Sector contains data")
     empty    = property(lambda self: (not self.video) and (not self.audio) and (not self.data), doc="Sector has no type")
     trigger  = _submode_flag(4, "Sector causes interrupt when read")
-    form2    = _submode_flag(5, "Sector has Form 2 (more data, less error correction)")
+    form2    = property(lambda self: bool((self.submode_raw | self.submode_copy) & (1<<5)), doc="Sector has Form 2 (more data, less error correction)")
     form1    = property(lambda self: not self.form2, doc="Sector has Form 1 (less data, more error correction)")
     realtime = _submode_flag(6, "Sector is for real-time reading")
     eof      = _submode_flag(7, "Sector is last in file")
