@@ -189,8 +189,11 @@ class ConcatenatedFile(AccessBySliceFile):
             start = start - file_start
             stop = stop - file_start
             ret = self.files[file][start:stop:step]
-            if rest:
-                ret += self.files[file+1][0:rest]
+            while rest and file + 1 < len(self.files):
+                file += 1
+                size = min(rest, self.lengths[file])
+                ret += self.files[file][0:size]
+                rest -= size
             return ret
 
     def ranges(self):
