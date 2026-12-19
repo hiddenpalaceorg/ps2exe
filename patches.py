@@ -39,18 +39,19 @@ def apply_patches():
         try:
             ret = orig_add_child(self, child, *args, **kwargs)
         except pycdlib.pycdlibexception.PyCdlibInvalidInput:
+            # The extents of a large file only differ by location, which pycdlib doesn't compare
+            if child.file_flags & (1 << child.FILE_FLAG_MULTI_EXTENT_BIT):
+                raise
             # Ignore this duplicate if its exactly the same as what's already in the ISO FS
             # Also allow . and .. to be duplicated as they will be ignored anyway
             if child in self.children or child.is_dot() or child.is_dotdot():
                 return
             raise
-        try:
-            idx = self.children.index(child)
-            if idx != len(self.children) - 1:
-                self.children.pop(idx)
-                self.children.append(child)
-        except ValueError:
-            pass
+        # Find the child by identity, the extents of a large file all compare equal
+        idx = next((i for i, c in enumerate(self.children) if c is child), None)
+        if idx is not None and idx != len(self.children) - 1:
+            self.children.pop(idx)
+            self.children.append(child)
         return ret
     pycdlib.dr.DirectoryRecord._add_child = _add_child
 
