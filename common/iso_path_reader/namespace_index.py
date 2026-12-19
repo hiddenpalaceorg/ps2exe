@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import logging
 
 LOGGER = logging.getLogger(__name__)
@@ -24,6 +25,12 @@ def normalize_path(path):
     if path.endswith(";1"):
         path = path[:-2]
     return path.casefold()
+
+
+def directory_identity(path):
+    # Stands in for the extents of a directory. Every view writes its own directory
+    # records, so a directory can only be matched across views by where it sits
+    return ("directory", normalize_path(path))
 
 
 class NamespaceLog:
@@ -61,39 +68,41 @@ class NamespaceLog:
 
 
 class NamespaceIndex:
-    # Case folded path -> extents map of a whole volume view, so a lookup another
+    # Case folded path -> identity map of a whole volume view, so a lookup another
     # view performed can be answered here without walking the image again
     def __init__(self, reader):
         self.by_path = {}
-        self.by_extents = {}
+        self.by_identity = {}
         self.entries = []
         self.complete = True
         self._digests = {}
         try:
-            for file in reader.iso_iterator(reader.get_root_dir(), recursive=True, include_dirs=True):
+            root = reader.get_root_dir()
+            for file in itertools.chain([root], reader.iso_iterator(root, recursive=True, include_dirs=True)):
                 try:
                     raw_path = reader.get_file_path(file)
                     is_dir = reader.is_directory(file)
-                    extents = reader.get_file_extents(file)
+                    identity = reader.namespace_identity(file)
                 except Exception:
                     self.complete = False
                     continue
-                if extents is None:
+                if identity is None:
                     self.complete = False
                     continue
                 path = normalize_path(raw_path)
-                self.by_path[path] = extents
-                self.entries.append((path, extents, is_dir))
-                if extents not in self.by_extents:
+                self.by_path[path] = identity
+                self.entries.append((path, identity, is_dir))
+                if identity not in self.by_identity:
                     try:
                         date = reader.get_file_date(file)
                     except Exception:
                         date = None
-                    self.by_extents[extents] = (raw_path, date)
+                    self.by_identity[identity] = (raw_path, date)
         except Exception as e:
             LOGGER.debug("Could not index the namespace of %s: %s", reader.volume_type, e)
             self.complete = False
-        self.entries.sort()
+        # A file and a directory can share a path, and their identities don't compare
+        self.entries.sort(key=lambda entry: (entry[0], repr(entry[1])))
 
     def resolve(self, path):
         return self.by_path.get(path, MISS)
@@ -106,7 +115,7 @@ class NamespaceIndex:
                 if self.resolve(entry[1]) != entry[2]:
                     return False
             elif kind in ("path", "date"):
-                found = self.by_extents.get(entry[1])
+                found = self.by_identity.get(entry[1])
                 if found is None or found[0 if kind == "path" else 1] != entry[2]:
                     return False
         return True
@@ -117,7 +126,7 @@ class NamespaceIndex:
             return self._digests[key]
         prefix = "/" if scope == "/" else scope + "/"
         hash = hashlib.md5()
-        for path, extents, is_dir in self.entries:
+        for path, identity, is_dir in self.entries:
             if is_dir and not include_dirs:
                 continue
             if not path.startswith(prefix):
@@ -126,7 +135,7 @@ class NamespaceIndex:
             if not remainder or (not recursive and "/" in remainder):
                 continue
             hash.update(path.encode("utf-8", errors="replace"))
-            hash.update(repr(extents).encode())
+            hash.update(repr(identity).encode())
         digest = hash.hexdigest()
         self._digests[key] = digest
         return digest

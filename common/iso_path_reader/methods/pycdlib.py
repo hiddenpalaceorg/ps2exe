@@ -10,7 +10,8 @@ from pycdlib.pycdlibexception import PyCdlibInvalidInput
 
 from common.iso_path_reader.methods.base import IsoPathReader
 from common.iso_path_reader.methods.chunked_hash_trait import ChunkedHashTrait
-from common.iso_path_reader.namespace_index import MISS, NamespaceIndex, NamespaceLog, normalize_path
+from common.iso_path_reader.namespace_index import MISS, NamespaceIndex, NamespaceLog, directory_identity, \
+    normalize_path
 from dates import datetime_from_iso_date
 from utils.files import ConcatenatedFile
 from utils.mmap import FakeMemoryMap
@@ -58,20 +59,27 @@ class PyCdLibPathReader(ChunkedHashTrait, IsoPathReader):
         except Exception:
             return None
 
+    def namespace_identity(self, file):
+        # What another view has to resolve a name to for it to count as this same
+        # file, or None when the file has no extents to tell that by
+        if file.is_dir():
+            return directory_identity(self._file_path(file))
+        return self.get_file_extents(file)
+
     def _record_lookup(self, kind, file, value):
         # A nested container resolved this file through our namespace; write
-        # the outcome down, or give up replaying if it has no extents to
+        # the outcome down, or give up replaying if it has no identity to
         # express it with
         log = self._namespace_log
         if log is None:
             return
-        extents = self.get_file_extents(file)
-        if extents is None:
+        identity = self.namespace_identity(file)
+        if identity is None:
             log.give_up()
         elif kind == "get":
-            log.record(("get", value, extents))
+            log.record(("get", value, identity))
         else:
-            log.record((kind, extents, value))
+            log.record((kind, identity, value))
 
     def namespace_replays(self, log, source_reader):
         # Would every name source_reader resolved while scanning a container also
