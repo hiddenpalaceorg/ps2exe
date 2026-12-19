@@ -324,7 +324,7 @@ class PyCdLibPathReader(ChunkedHashTrait, IsoPathReader):
             readers = [FakeMemoryMap(f)]
             offsets = [0]
             while file.data_continuation:
-                offsets.append(file.get_data_length())
+                offsets.append(file.get_data_length() + offsets[-1])
                 file = file.data_continuation
                 f = file_io_cls(file.inode, self.iso.logical_block_size)
                 f.__enter__()
